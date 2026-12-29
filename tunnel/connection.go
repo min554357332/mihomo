@@ -169,6 +169,7 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 	defer func() {
 		sender.Close()
 		_ = pc.Close()
+		connectionFinished(pc)
 		closeAllLocalCoon(key)
 		natTable.Delete(key)
 	}()

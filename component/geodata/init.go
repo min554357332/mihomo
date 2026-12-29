@@ -87,8 +87,32 @@ func downloadToPath(url string, path string) (err error) {
 	return err
 }
 
+type managedFiles struct{ site, country bool }
+
+var managed atomic.TypedValue[managedFiles]
+
+func SetManagedGeoFiles(site, country bool) {
+	managed.Store(managedFiles{site, country})
+}
+
+const localFileError = "resourcesUnavailable"
+
+func requireManagedFile(allowed bool, path, name string) error {
+	if allowed {
+		if stat, err := os.Stat(path); err == nil && stat.Mode().IsRegular() && stat.Size() > 0 {
+			if err := Verify(name); err == nil {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%s: %s", localFileError, "local rule file unavailable")
+}
+
 func InitGeoSite() error {
 	geoSiteEnable.Store(true)
+	if files, ok := managed.LoadOk(); ok {
+		return requireManagedFile(files.site, C.Path.GeoSite(), C.GeositeName)
+	}
 	initGeoSiteMutex.Lock()
 	defer initGeoSiteMutex.Unlock()
 	if _, err := os.Stat(C.Path.GeoSite()); os.IsNotExist(err) {
@@ -116,6 +140,9 @@ func InitGeoSite() error {
 
 func InitGeoIP() error {
 	geoIpEnable.Store(true)
+	if files, ok := managed.LoadOk(); ok {
+		return requireManagedFile(files.country && GeodataMode(), C.Path.GeoIP(), C.GeoipName)
+	}
 	initGeoIPMutex.Lock()
 	defer initGeoIPMutex.Unlock()
 	if GeodataMode() {
@@ -166,6 +193,9 @@ func InitGeoIP() error {
 }
 
 func InitASN() error {
+	if _, ok := managed.LoadOk(); ok {
+		return fmt.Errorf("%s: local ASN database unavailable", localFileError)
+	}
 	asnEnable.Store(true)
 	initASNMutex.Lock()
 	defer initASNMutex.Unlock()

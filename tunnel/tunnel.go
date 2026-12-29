@@ -45,9 +45,9 @@ var (
 	rules         []C.Rule
 	listeners     = make(map[string]C.InboundListener)
 	subRules      map[string][]C.Rule
-	proxies       = make(map[string]C.Proxy)
-	providers     map[string]P.ProxyProvider
-	ruleProviders map[string]P.RuleProvider
+	proxies       = atomic.NewTypedValue(make(map[string]C.Proxy))
+	providers     atomic.TypedValue[map[string]P.ProxyProvider]
+	ruleProviders atomic.TypedValue[map[string]P.RuleProvider]
 	configMux     sync.RWMutex
 
 	// for compatibility, lazy init
@@ -57,7 +57,7 @@ var (
 	udpInOnce sync.Once
 
 	// Outbound Rule
-	mode = Rule
+	mode = atomic.NewInt32Enum(Rule)
 
 	// default timeout for UDP session
 	udpTimeout = 60 * time.Second
@@ -69,6 +69,34 @@ var (
 
 	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
 )
+
+type UDPRefusal func(packet C.PacketAdapter, metadata *C.Metadata, proxy C.Proxy) bool
+
+type HostMatcher func(host string) bool
+
+var RefuseUDP atomic.TypedValue[UDPRefusal]
+
+var AlwaysDirect atomic.TypedValue[HostMatcher]
+
+var errRefusedUDP = errors.New("udp refused")
+
+var ConnectionFailed atomic.TypedValue[func(metadata *C.Metadata, proxy C.Proxy, err error, started time.Time)]
+
+var ConnectionFinished atomic.TypedValue[func(flow statistic.Tracker)]
+
+func connectionFailed(ctx context.Context, metadata *C.Metadata, proxy C.Proxy, err error) {
+	if observe := ConnectionFailed.Load(); observe != nil {
+		deadline, _ := ctx.Deadline()
+		observe(metadata, proxy, err, deadline.Add(-C.DefaultTCPTimeout))
+	}
+}
+
+func connectionFinished(connection C.Connection) {
+	observe := ConnectionFinished.Load()
+	if flow, tracked := connection.(statistic.Tracker); tracked && observe != nil {
+		observe(flow)
+	}
+}
 
 type tunnel struct{}
 
@@ -117,15 +145,15 @@ func (t tunnel) NatTable() C.NatTable {
 }
 
 func (t tunnel) Proxies() map[string]C.Proxy {
-	return proxies
+	return proxies.Load()
 }
 
 func (t tunnel) Providers() map[string]P.ProxyProvider {
-	return providers
+	return providers.Load()
 }
 
 func (t tunnel) RuleProviders() map[string]P.RuleProvider {
-	return ruleProviders
+	return ruleProviders.Load()
 }
 
 func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
@@ -207,9 +235,9 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, newRuleProvi
 	configMux.Lock()
 	oldRules = rules
 	oldSubRule = subRules
-	oldRuleProviders = ruleProviders
+	oldRuleProviders = ruleProviders.Load()
 	rules = newRules
-	ruleProviders = newRuleProviders
+	ruleProviders.Store(newRuleProviders)
 	subRules = newSubRule
 	configMux.Unlock()
 	return
@@ -217,26 +245,26 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, newRuleProvi
 
 // Proxies return all proxies
 func Proxies() map[string]C.Proxy {
-	return proxies
+	return proxies.Load()
 }
 
 // Providers return all compatible providers
 func Providers() map[string]P.ProxyProvider {
-	return providers
+	return providers.Load()
 }
 
 // RuleProviders return all loaded rule providers
 func RuleProviders() map[string]P.RuleProvider {
-	return ruleProviders
+	return ruleProviders.Load()
 }
 
 // UpdateProxies handle update proxies
 func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) (oldProxies map[string]C.Proxy, oldProviders map[string]P.ProxyProvider) {
 	configMux.Lock()
-	oldProxies = proxies
-	oldProviders = providers
-	proxies = newProxies
-	providers = newProviders
+	oldProxies = proxies.Load()
+	oldProviders = providers.Load()
+	proxies.Store(newProxies)
+	providers.Store(newProviders)
 	configMux.Unlock()
 	return
 }
@@ -256,12 +284,12 @@ func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
 
 // Mode return current mode
 func Mode() TunnelMode {
-	return mode
+	return mode.Load()
 }
 
 // SetMode change the mode of tunnel
 func SetMode(m TunnelMode) {
-	mode = m
+	mode.Store(m)
 }
 
 func FindProcessMode() process.FindProcessMode {
@@ -324,7 +352,7 @@ func preHandleMetadata(metadata *C.Metadata) error {
 func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
 	if metadata.SpecialProxy != "" {
 		var exist bool
-		proxy, exist = proxies[metadata.SpecialProxy]
+		proxy, exist = proxies.Load()[metadata.SpecialProxy]
 		if !exist {
 			err = fmt.Errorf("proxy %s not found", metadata.SpecialProxy)
 		}
@@ -384,7 +412,7 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 			}
 		},
 		CheckPassRule: func(adapterName string) bool {
-			adapter, ok := proxies[adapterName]
+			adapter, ok := proxies.Load()[adapterName]
 			if !ok {
 				return false
 			}
@@ -405,11 +433,15 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		helper.FindProcess = nil
 	}
 
-	switch mode {
+	if direct := AlwaysDirect.Load(); direct != nil && direct(metadata.RuleHost()) {
+		return proxies.Load()["DIRECT"], nil, nil
+	}
+
+	switch Mode() {
 	case Direct:
-		proxy = proxies["DIRECT"]
+		proxy = proxies.Load()["DIRECT"]
 	case Global:
-		proxy = proxies["GLOBAL"]
+		proxy = proxies.Load()["GLOBAL"]
 	// Rule
 	default:
 		proxy, rule, err = match(metadata, helper)
@@ -470,6 +502,10 @@ func handleUDPConn(packet C.PacketAdapter) {
 				return nil, nil, err
 			}
 
+			if refuse := RefuseUDP.Load(); refuse != nil && refuse(packet, metadata, proxy) {
+				return nil, nil, errRefusedUDP
+			}
+
 			dialMetadata := metadata.Pure()
 			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
 			defer cancel()
@@ -479,6 +515,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 				logMetadataErr(metadata, rule, proxy, err)
 			})
 			if err != nil {
+				connectionFailed(ctx, metadata, proxy, err)
 				return nil, nil, err
 			}
 			logMetadata(metadata, rule, rawPc)
@@ -615,6 +652,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 		logMetadataErr(metadata, rule, proxy, err)
 	})
 	if err != nil {
+		connectionFailed(ctx, metadata, proxy, err)
 		return
 	}
 	logMetadata(metadata, rule, remoteConn)
@@ -629,6 +667,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 	defer peekMutex.Unlock()
 	_ = conn.SetReadDeadline(time.Time{}) // reset
 	handleSocket(conn, remoteConn)
+	connectionFinished(remoteConn)
 }
 
 func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
@@ -649,9 +688,9 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 		} else {
 			log.Infoln("[%s] %s --> %s match %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), rule.RuleType().String(), remoteConn.Chains().String())
 		}
-	case mode == Global:
+	case Mode() == Global:
 		log.Infoln("[%s] %s --> %s using GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
-	case mode == Direct:
+	case Mode() == Direct:
 		log.Infoln("[%s] %s --> %s using DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
 	default:
 		log.Infoln("[%s] %s --> %s doesn't match any rule using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
@@ -659,9 +698,6 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
 }
 
 func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
-	configMux.RLock()
-	defer configMux.RUnlock()
-
 	var rematchChain []string
 	for {
 		var rematchProxy C.Proxy
@@ -669,7 +705,7 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 	GetRules:
 		for _, rule := range getRules(metadata) {
 			if matched, ada := rule.Match(metadata, helper); matched {
-				adapter, ok := proxies[ada]
+				adapter, ok := proxies.Load()[ada]
 				if !ok {
 					continue
 				}
@@ -713,11 +749,13 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 			log.Debugln("[Rule] rematch proxy %s update metadata to rematch-name=%q sub-rule=%q", rematchProxy.Name(), metadata.InName, metadata.SpecialRules)
 			continue
 		}
-		return proxies["DIRECT"], nil, nil
+		return proxies.Load()["DIRECT"], nil, nil
 	}
 }
 
 func getRules(metadata *C.Metadata) []C.Rule {
+	configMux.RLock()
+	defer configMux.RUnlock()
 	if sr, ok := subRules[metadata.SpecialRules]; ok {
 		log.Debugln("[Rule] use %s rules", metadata.SpecialRules)
 		return sr

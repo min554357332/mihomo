@@ -29,6 +29,8 @@ var (
 	tcpConcurrent = atomic.NewBool(false)
 )
 
+var ErrorUnresolved = errors.New("dns resolve failed")
+
 func SetTcpConcurrent(concurrent bool) {
 	tcpConcurrent.Store(concurrent)
 }
@@ -397,7 +399,7 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 		ips, err = resolver.LookupIPWithResolver(ctx, host, preferResolver)
 	}
 	if err != nil {
-		return nil, "-1", fmt.Errorf("dns resolve failed: %w", err)
+		return nil, "-1", fmt.Errorf("%w: %w", ErrorUnresolved, err)
 	}
 	for i, ip := range ips {
 		if ip.Is4In6() {

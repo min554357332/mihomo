@@ -302,6 +302,10 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 		return res.Msg, res.Error
 	}
 
+	if r.fallback != nil && r.fallbackLazyQuery && len(r.fallbackIPFilters) == 0 && len(r.fallbackDomainFilters) == 0 {
+		return r.exchangeWithBackup(ctx, m)
+	}
+
 	onlyFallback := r.shouldOnlyQueryFallback(m)
 
 	if onlyFallback {
@@ -340,6 +344,35 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 	res = <-fallbackMsg
 	msg, err = res.Msg, res.Error
 	return
+}
+
+const backupDelay = time.Second
+
+func (r *Resolver) exchangeWithBackup(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+	mainReply := r.asyncExchange(ctx, r.main, m)
+	timer := time.NewTimer(backupDelay)
+	defer timer.Stop()
+	select {
+	case reply := <-mainReply:
+		if reply.Error != nil {
+			reply = <-r.asyncExchange(ctx, r.fallback, m)
+		}
+		return reply.Msg, reply.Error
+	case <-timer.C:
+	}
+	backupReply := r.asyncExchange(ctx, r.fallback, m)
+	var reply *result
+	select {
+	case reply = <-mainReply:
+		if reply.Error != nil {
+			reply = <-backupReply
+		}
+	case reply = <-backupReply:
+		if reply.Error != nil {
+			reply = <-mainReply
+		}
+	}
+	return reply.Msg, reply.Error
 }
 
 func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (ips []netip.Addr, err error) {

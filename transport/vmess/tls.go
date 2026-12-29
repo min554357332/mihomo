@@ -2,6 +2,7 @@ package vmess
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"net"
 
@@ -34,7 +35,23 @@ type TLSConfig struct {
 	TLSMirrorDialer   tlsmirror.EnrollmentDialer
 }
 
+var VerifyServer func(host string, certificates []*x509.Certificate, verify func() error) error
+
 func (cfg *TLSConfig) ToStdConfig() (*tls.Config, error) {
+	config, err := cfg.standardConfig()
+	if err != nil || VerifyServer == nil || cfg.SkipCertVerify || cfg.FingerPrint != "" || cfg.NameCertVerify != "" || cfg.Host == "" {
+		return config, err
+	}
+	host := cfg.Host
+	verify := ca.NewNameCertVerifier(host, config.RootCAs, config.Time)
+	config.InsecureSkipVerify = true
+	config.VerifyConnection = func(state tls.ConnectionState) error {
+		return VerifyServer(host, state.PeerCertificates, func() error { return verify(state.PeerCertificates) })
+	}
+	return config, nil
+}
+
+func (cfg *TLSConfig) standardConfig() (*tls.Config, error) {
 	return ca.GetTLSConfig(ca.Option{
 		TLSConfig: &tls.Config{
 			ServerName:         cfg.Host,
