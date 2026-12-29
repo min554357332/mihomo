@@ -12,11 +12,22 @@ import (
 
 // The Chrome version generator will suffer from deviation of a normal distribution.
 
+var Clock = time.Now
+
+var versionBase = time.Date(2026, 1, 13, 0, 0, 0, 0, time.UTC)
+
+func versionTime() time.Time {
+	if now := Clock(); now.After(versionBase) {
+		return now
+	}
+	return versionBase
+}
+
 func ChromeVersion() int {
 	// Start from Chrome 144, released on 2026.1.13.
 	var startVersion int = 144
 	var timeStart int64 = time.Date(2026, 1, 13, 0, 0, 0, 0, time.UTC).Unix() / 86400
-	var timeCurrent int64 = time.Now().Unix() / 86400
+	var timeCurrent int64 = versionTime().Unix() / 86400
 	var timeDiff int = int((timeCurrent - timeStart - 35)) - int(math.Floor(math.Pow(randv2.Float64(), 2)*105))
 	var version int = startVersion + (timeDiff / 35) // It's 31.15 currently.
 	if version < startVersion {
@@ -33,7 +44,7 @@ var safariMinorMap [25]int = [25]int{0, 0, 0, 1, 1,
 
 func CurlVersion() string {
 	// curl 8.0.0 was released on 20/03/2023.
-	var timeCurrent int64 = time.Now().Unix() / 86400
+	var timeCurrent int64 = versionTime().Unix() / 86400
 	var timeStart int64 = time.Date(2023, 3, 20, 0, 0, 0, 0, time.UTC).Unix() / 86400
 	var timeDiff int = int((timeCurrent - timeStart - 60)) - int(math.Floor(math.Pow(randv2.Float64(), 2)*165))
 	var minorValue int = int(timeDiff / 57) // The release cadence is actually 56.67 days.
@@ -41,13 +52,13 @@ func CurlVersion() string {
 }
 func FirefoxVersion() int {
 	// Firefox 128 ESR was released on 09/07/2023.
-	var timeCurrent int64 = time.Now().Unix() / 86400
+	var timeCurrent int64 = versionTime().Unix() / 86400
 	var timeStart int64 = time.Date(2024, 7, 29, 0, 0, 0, 0, time.UTC).Unix() / 86400
 	var timeDiff = timeCurrent - timeStart - 25 - int64(math.Floor(math.Pow(randv2.Float64(), 2)*50))
 	return int(timeDiff/30) + 128
 }
 func SafariVersion() string {
-	var anchoredTime time.Time = time.Now()
+	var anchoredTime time.Time = versionTime()
 	var releaseYear int = anchoredTime.Year()
 	var splitPoint time.Time = time.Date(releaseYear, 9, 23, 0, 0, 0, 0, time.UTC)
 	var delayedDays = int(math.Floor(math.Pow(randv2.Float64(), 3) * 75))
